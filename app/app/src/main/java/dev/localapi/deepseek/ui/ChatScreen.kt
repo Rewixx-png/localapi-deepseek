@@ -4,7 +4,11 @@ import dev.localapi.deepseek.AppScreen
 import dev.localapi.deepseek.AppState
 import dev.localapi.deepseek.ChatMessage
 import dev.localapi.deepseek.ChatSummaryItem
+import dev.localapi.deepseek.InstructionValidationError
 import dev.localapi.deepseek.SandboxNotice
+import dev.localapi.deepseek.SaveInstructionOutcome
+import dev.localapi.deepseek.SavedInstruction
+import dev.localapi.deepseek.SavedInstructionStore
 import dev.localapi.deepseek.SettingsPane
 import dev.localapi.deepseek.ToolBlockData
 
@@ -73,6 +77,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Image
@@ -130,6 +136,8 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
@@ -413,11 +421,28 @@ fun ChatScreen(state: AppState) {
                         }
                     },
                     actions = {
+                        val hasInstruction = state.systemPrompt.isNotBlank()
                         IconButton(onClick = {
                             focus.clearFocus()
                             showSystemSheet = true
                         }) {
-                            Icon(Icons.Rounded.Tune, contentDescription = "Параметры чата")
+                            Box {
+                                Icon(
+                                    Icons.Rounded.Tune,
+                                    contentDescription = "Параметры чата",
+                                    tint = if (hasInstruction) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                                if (hasInstruction) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary)
+                                            .border(1.5.dp, topColor, CircleShape)
+                                    )
+                                }
+                            }
                         }
                         FilledTonalIconButton(
                             onClick = { state.newDraftChat(state.agentMode) },
@@ -462,6 +487,10 @@ fun ChatScreen(state: AppState) {
                     if (state.messages.isEmpty() && !state.streaming) {
                         EmptyChatHero(
                             state = state,
+                            onOpenOptions = {
+                                focus.clearFocus()
+                                showSystemSheet = true
+                            },
                             modifier = Modifier.weight(1f).fillMaxWidth()
                         )
                     } else {
@@ -729,7 +758,8 @@ private fun AgentDockStrip(state: AppState) {
 }
 
 @Composable
-private fun EmptyChatHero(state: AppState, modifier: Modifier = Modifier) {
+private fun EmptyChatHero(state: AppState, onOpenOptions: () -> Unit, modifier: Modifier = Modifier) {
+    val activeInstruction = state.activeSavedInstruction()
     val suggestions = if (state.agentMode) {
         listOf("Проверь, что лежит в /workspace", "Запусти диагностику окружения", "Установи утилиты через install-base")
     } else {
@@ -774,6 +804,20 @@ private fun EmptyChatHero(state: AppState, modifier: Modifier = Modifier) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (state.systemPrompt.isNotBlank() || state.savedInstructions.isNotEmpty()) {
+            Spacer(Modifier.height(12.dp))
+            val pillLabel = when {
+                activeInstruction != null -> "Инструкция: ${activeInstruction.name}"
+                state.systemPrompt.isNotBlank() -> "Системная инструкция активна"
+                else -> "Инструкции (${state.savedInstructions.size})"
+            }
+            TonalActionPill(
+                label = pillLabel,
+                icon = Icons.Rounded.Tune,
+                active = state.systemPrompt.isNotBlank(),
+                onClick = onOpenOptions
+            )
+        }
         Spacer(Modifier.height(22.dp))
         Column(verticalArrangement = Arrangement.spacedBy(8.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             suggestions.forEach { hint ->
@@ -1462,7 +1506,77 @@ private fun ChatComposerBar(state: AppState) {
 @Composable
 private fun ChatOptionsSheet(state: AppState, onDismiss: () -> Unit) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var promptDraft by remember(state.systemPrompt) { mutableStateOf(state.systemPrompt) }
+    val sheetScroll = rememberScrollState()
+    val scope = rememberCoroutineScope()
+    val nameFocus = remember { FocusRequester() }
+    val contentFocus = remember { FocusRequester() }
+
+    var editorOpen by remember { mutableStateOf(state.savedInstructions.isEmpty()) }
+    var editingId by remember { mutableStateOf<String?>(null) }
+    var nameDraft by remember { mutableStateOf("") }
+    var promptDraft by remember { mutableStateOf(if (state.savedInstructions.isEmpty()) state.systemPrompt else "") }
+    var nameError by remember { mutableStateOf<String?>(null) }
+    var contentError by remember { mutableStateOf<String?>(null) }
+    var deleteCandidate by remember { mutableStateOf<SavedInstruction?>(null) }
+
+    val activePreset = state.activeSavedInstruction()
+
+    fun openNewEditor(prefillPrompt: String = "") {
+        editingId = null
+        nameDraft = ""
+        promptDraft = prefillPrompt
+        nameError = null
+        contentError = null
+        editorOpen = true
+        scope.launch { sheetScroll.animateScrollTo(0) }
+    }
+
+    fun openEditEditor(item: SavedInstruction) {
+        editingId = item.id
+        nameDraft = item.name
+        promptDraft = item.content
+        nameError = null
+        contentError = null
+        editorOpen = true
+        scope.launch { sheetScroll.animateScrollTo(0) }
+    }
+
+    fun closeEditor() {
+        editingId = null
+        nameDraft = ""
+        promptDraft = ""
+        nameError = null
+        contentError = null
+        editorOpen = false
+    }
+
+    fun submitEditor() {
+        val nErr = SavedInstructionStore.validateName(state.savedInstructions, nameDraft, editingId)
+        val cErr = SavedInstructionStore.validateContent(promptDraft)
+        nameError = nErr?.message
+        contentError = cErr?.message
+        if (nErr != null) {
+            runCatching { nameFocus.requestFocus() }
+            return
+        }
+        if (cErr != null) {
+            runCatching { contentFocus.requestFocus() }
+            return
+        }
+        val isNew = editingId == null
+        when (val outcome = state.saveInstruction(nameDraft, promptDraft, editId = editingId, activate = isNew)) {
+            is SaveInstructionOutcome.Saved -> closeEditor()
+            is SaveInstructionOutcome.Error -> {
+                if (outcome.error == InstructionValidationError.EMPTY_CONTENT) {
+                    contentError = outcome.error.message
+                    runCatching { contentFocus.requestFocus() }
+                } else {
+                    nameError = outcome.error.message
+                    runCatching { nameFocus.requestFocus() }
+                }
+            }
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -1475,12 +1589,15 @@ private fun ChatOptionsSheet(state: AppState, onDismiss: () -> Unit) {
                 .fillMaxWidth()
                 .navigationBarsPadding()
                 .imePadding()
-                .verticalScroll(rememberScrollState())
+                .verticalScroll(sheetScroll)
                 .padding(horizontal = 20.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text("Параметры чата", style = MaterialTheme.typography.titleLarge)
-            Row(modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
                 if (!state.isWebSession()) {
                     TonalActionPill(
                         label = state.modelShortLabel(),
@@ -1518,27 +1635,362 @@ private fun ChatOptionsSheet(state: AppState, onDismiss: () -> Unit) {
                 }
             }
 
-            OutlinedTextField(
-                value = promptDraft,
-                onValueChange = { promptDraft = it },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 120.dp, max = 220.dp),
-                shape = RoundedCornerShape(18.dp),
-                label = { Text("Системная инструкция") },
-                placeholder = { Text("Например: отвечай кратко, по делу и с примерами кода") }
-            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
 
-            Button(
-                onClick = {
-                    state.updateSystemPrompt(promptDraft)
-                    onDismiss()
-                    state.showToast(if (promptDraft.trim().isNotEmpty()) "Системная инструкция сохранена" else "Инструкция очищена")
-                },
-                modifier = Modifier.fillMaxWidth().height(48.dp),
-                shape = CircleShape
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Сохранить")
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Системные инструкции", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        text = when {
+                            activePreset != null -> "Активна: ${activePreset.name}"
+                            state.systemPrompt.isNotBlank() -> "Активна (без названия)"
+                            else -> "Не выбрана"
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (state.systemPrompt.isNotBlank()) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                TonalActionPill(
+                    label = "Новая",
+                    icon = Icons.Rounded.Add,
+                    active = editorOpen && editingId == null,
+                    onClick = {
+                        if (editorOpen && editingId == null && state.savedInstructions.isNotEmpty()) {
+                            closeEditor()
+                        } else {
+                            openNewEditor()
+                        }
+                    }
+                )
             }
+
+            if (state.systemPrompt.isNotBlank() && activePreset == null) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                "Текущая инструкция (не сохранена)",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { state.clearSystemPrompt() }) {
+                                Text("Отключить")
+                            }
+                        }
+                        Text(
+                            state.systemPrompt.replace('\n', ' '),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!editorOpen) {
+                            FilledTonalButton(
+                                onClick = { openNewEditor(prefillPrompt = state.systemPrompt) },
+                                shape = CircleShape
+                            ) {
+                                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Дать название и сохранить")
+                            }
+                        }
+                    }
+                }
+            }
+
+            AnimatedVisibility(visible = editorOpen) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f), RoundedCornerShape(20.dp))
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                if (editingId == null) "Новая инструкция" else "Редактирование инструкции",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (state.savedInstructions.isNotEmpty() || editingId != null) {
+                                IconButton(onClick = { closeEditor() }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Закрыть редактор", modifier = Modifier.size(18.dp))
+                                }
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = nameDraft,
+                            onValueChange = { next ->
+                                nameDraft = next
+                                    .replace('\n', ' ')
+                                    .replace('\r', ' ')
+                                    .take(SavedInstructionStore.MAX_NAME_LENGTH)
+                                nameError = null
+                            },
+                            modifier = Modifier.fillMaxWidth().focusRequester(nameFocus),
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            label = { Text("Название инструкции *") },
+                            placeholder = { Text("Например: Код-ревью, Переводчик, Кратко") },
+                            isError = nameError != null,
+                            supportingText = {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(
+                                        nameError ?: "Обязательно укажите название",
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    Text("${nameDraft.trim().length}/${SavedInstructionStore.MAX_NAME_LENGTH}")
+                                }
+                            }
+                        )
+
+                        OutlinedTextField(
+                            value = promptDraft,
+                            onValueChange = {
+                                promptDraft = it
+                                contentError = null
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 104.dp, max = 200.dp)
+                                .focusRequester(contentFocus),
+                            shape = RoundedCornerShape(16.dp),
+                            label = { Text("Текст системной инструкции *") },
+                            placeholder = { Text("Например: отвечай кратко, по делу и с примерами кода") },
+                            isError = contentError != null,
+                            supportingText = contentError?.let { err -> { Text(err) } }
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (state.savedInstructions.isNotEmpty() || editingId != null) {
+                                TextButton(onClick = { closeEditor() }) {
+                                    Text("Отмена")
+                                }
+                            }
+                            Spacer(Modifier.weight(1f))
+                            Button(
+                                onClick = { submitEditor() },
+                                shape = CircleShape
+                            ) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text(if (editingId == null) "Сохранить и выбрать" else "Сохранить")
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (state.savedInstructions.isNotEmpty()) {
+                val totalRows = state.savedInstructions.size + 1
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    val noneActive = state.systemPrompt.isBlank()
+                    SavedInstructionRow(
+                        index = 0,
+                        count = totalRows,
+                        title = "Без инструкции",
+                        preview = "Обычный режим без системного промпта",
+                        selected = noneActive,
+                        onSelect = { if (!noneActive) state.clearSystemPrompt() },
+                        onEdit = null,
+                        onDelete = null
+                    )
+                    state.savedInstructions.forEachIndexed { idx, item ->
+                        val isSelected = item.id == state.activeInstructionId
+                        SavedInstructionRow(
+                            index = idx + 1,
+                            count = totalRows,
+                            title = item.name,
+                            preview = item.content.replace('\n', ' '),
+                            selected = isSelected,
+                            onSelect = { if (!isSelected) state.selectSavedInstruction(item) },
+                            onEdit = { openEditEditor(item) },
+                            onDelete = { deleteCandidate = item }
+                        )
+                    }
+                }
+            } else if (!editorOpen) {
+                Surface(
+                    shape = RoundedCornerShape(18.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            "Нет сохранённых инструкций",
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            "Сохраните системную инструкцию с названием, чтобы быстро выбирать её для чатов.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        FilledTonalButton(onClick = { openNewEditor() }, shape = CircleShape) {
+                            Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Создать инструкцию")
+                        }
+                    }
+                }
+            }
+
             Spacer(Modifier.height(8.dp))
+        }
+    }
+
+    deleteCandidate?.let { item ->
+        AlertDialog(
+            onDismissRequest = { deleteCandidate = null },
+            title = { Text("Удалить инструкцию?") },
+            text = { Text("Инструкция «${item.name}» будет удалена из сохранённых.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (editingId == item.id) closeEditor()
+                    state.deleteSavedInstruction(item.id)
+                    deleteCandidate = null
+                }) { Text("Удалить", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCandidate = null }) { Text("Отмена") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun SavedInstructionRow(
+    index: Int,
+    count: Int,
+    title: String,
+    preview: String,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onEdit: (() -> Unit)?,
+    onDelete: (() -> Unit)?
+) {
+    val interaction = remember { MutableInteractionSource() }
+    val shape = groupedItemShape(index, count)
+    val bg by animateColorAsState(
+        if (selected) MaterialTheme.colorScheme.secondaryContainer else MaterialTheme.colorScheme.surfaceContainerHigh,
+        label = "instr_row_bg"
+    )
+    val borderColor by animateColorAsState(
+        if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.55f) else Color.Transparent,
+        label = "instr_row_border"
+    )
+
+    Surface(
+        onClick = onSelect,
+        interactionSource = interaction,
+        shape = shape,
+        color = bg,
+        modifier = Modifier
+            .fillMaxWidth()
+            .then(if (index > 0) Modifier.padding(top = 2.dp) else Modifier)
+            .springBounce(interaction)
+            .border(1.dp, borderColor, shape)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = if (onEdit != null) 6.dp else 14.dp, top = 12.dp, bottom = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(22.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) MaterialTheme.colorScheme.primary else Color.Transparent)
+                    .border(
+                        width = if (selected) 0.dp else 1.5.dp,
+                        color = if (selected) Color.Transparent else MaterialTheme.colorScheme.outline,
+                        shape = CircleShape
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (selected) {
+                    Icon(
+                        Icons.Rounded.Check,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onPrimary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+            }
+
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(
+                    title,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    preview,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (selected) MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.8f) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (onEdit != null && onDelete != null) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconButton(onClick = onEdit, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Rounded.Edit,
+                            contentDescription = "Редактировать",
+                            tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(onClick = onDelete, modifier = Modifier.size(34.dp)) {
+                        Icon(
+                            Icons.Rounded.DeleteOutline,
+                            contentDescription = "Удалить",
+                            tint = if (selected) MaterialTheme.colorScheme.onSecondaryContainer else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+            }
         }
     }
 }

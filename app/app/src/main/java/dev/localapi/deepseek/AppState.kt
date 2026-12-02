@@ -192,6 +192,10 @@ class AppState(private val activity: Activity) {
     var effort by mutableStateOf(prefs.getString("effort", "high") ?: "high")
     var search by mutableStateOf(prefs.getBoolean("search", false))
     var systemPrompt by mutableStateOf(prefs.getString("systemPrompt", "") ?: "")
+    val savedInstructions = mutableStateListOf<SavedInstruction>()
+    var activeInstructionId by mutableStateOf<String?>(
+        prefs.getString("activeInstructionId", null)?.takeIf { it.isNotBlank() }
+    )
 
     // Chat & Streaming
     var agentMode by mutableStateOf(false)
@@ -252,6 +256,7 @@ class AppState(private val activity: Activity) {
     var updateInstalling by mutableStateOf(false)
 
     init {
+        loadSavedInstructions()
         loadJournal()
         wireListeners()
     }
@@ -705,7 +710,96 @@ class AppState(private val activity: Activity) {
     fun updateThinking(t: Boolean) { thinking = t; prefs.edit().putBoolean("thinking", t).apply() }
     fun updateEffort(e: String) { effort = e; prefs.edit().putString("effort", e).apply() }
     fun updateSearch(s: Boolean) { search = s; prefs.edit().putBoolean("search", s).apply() }
-    fun updateSystemPrompt(s: String) { systemPrompt = s.trim(); prefs.edit().putString("systemPrompt", systemPrompt).apply() }
+    fun updateSystemPrompt(s: String) {
+        val clean = s.trim()
+        val resolvedId = SavedInstructionStore.resolveActiveId(savedInstructions, activeInstructionId, clean)
+        persistActivePrompt(clean, resolvedId)
+    }
+
+    fun activeSavedInstruction(): SavedInstruction? {
+        val id = activeInstructionId ?: return null
+        return savedInstructions.firstOrNull { it.id == id }
+    }
+
+    fun selectSavedInstruction(item: SavedInstruction) {
+        persistActivePrompt(item.content, item.id)
+        showToast("Выбрана инструкция «${item.name}»")
+    }
+
+    fun clearSystemPrompt() {
+        persistActivePrompt("", null)
+        showToast("Системная инструкция отключена")
+    }
+
+    fun saveInstruction(
+        name: String,
+        content: String,
+        editId: String? = null,
+        activate: Boolean = true
+    ): SaveInstructionOutcome {
+        val validationError = SavedInstructionStore.validate(savedInstructions, name, content, editId)
+        if (validationError != null) return SaveInstructionOutcome.Error(validationError)
+
+        val result = SavedInstructionStore.upsert(
+            existing = savedInstructions.toList(),
+            name = name,
+            content = content,
+            editId = editId
+        )
+        savedInstructions.clear()
+        savedInstructions.addAll(result.items)
+        persistSavedInstructions()
+
+        if (activate || (editId != null && activeInstructionId == editId)) {
+            persistActivePrompt(result.saved.content, result.saved.id)
+        }
+        val toast = when {
+            result.updated -> "Инструкция «${result.saved.name}» обновлена"
+            activate -> "Инструкция «${result.saved.name}» сохранена и выбрана"
+            else -> "Инструкция «${result.saved.name}» сохранена"
+        }
+        showToast(toast)
+        return SaveInstructionOutcome.Saved(result.saved, result.updated)
+    }
+
+    fun deleteSavedInstruction(id: String) {
+        val target = savedInstructions.firstOrNull { it.id == id } ?: return
+        val remaining = SavedInstructionStore.delete(savedInstructions.toList(), id)
+        savedInstructions.clear()
+        savedInstructions.addAll(remaining)
+        persistSavedInstructions()
+        if (activeInstructionId == id) {
+            persistActivePrompt("", null)
+        }
+        showToast("Инструкция «${target.name}» удалена")
+    }
+
+    private fun loadSavedInstructions() {
+        val loaded = SavedInstructionStore.decodeJson(prefs.getString("savedInstructions", null))
+        savedInstructions.clear()
+        savedInstructions.addAll(loaded)
+        val resolved = SavedInstructionStore.resolveActiveId(savedInstructions, activeInstructionId, systemPrompt)
+        if (resolved != activeInstructionId) {
+            activeInstructionId = resolved
+            prefs.edit().putString("activeInstructionId", resolved ?: "").apply()
+        }
+    }
+
+    private fun persistSavedInstructions() {
+        prefs.edit()
+            .putString("savedInstructions", SavedInstructionStore.encodeJson(savedInstructions.toList()))
+            .apply()
+    }
+
+    private fun persistActivePrompt(prompt: String, instructionId: String?) {
+        val clean = prompt.trim()
+        systemPrompt = clean
+        activeInstructionId = instructionId?.takeIf { clean.isNotEmpty() }
+        prefs.edit()
+            .putString("systemPrompt", systemPrompt)
+            .putString("activeInstructionId", activeInstructionId ?: "")
+            .apply()
+    }
 
     fun updateServerPort(port: Int) {
         val clamped = port.coerceIn(AppConfig.MIN_LOCAL_API_PORT, AppConfig.MAX_LOCAL_API_PORT)
